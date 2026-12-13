@@ -1,0 +1,287 @@
+# Broadlink RM4C Mini - board rm4ir v3.3 (2018-11-12), older generation
+# Wi-Fi module BL3336-P = Realtek RTL8710BN (AmebaZ), 2 MiB flash
+# Adapted from BlairC1's working config (phdindota/broadlink-rm4mini-esphome issue #4).
+# Infrared proxy only (transmit + receive) + serial proxy; no AC, no temp/humidity.
+#
+# Flash/serial UART pads on this board: TXD0 / RXD0 / GND.
+#   TXD0 = PA30 (chip TX2, hardware UART2) - download-mode strap: hold to GND at power-on
+#   RXD0 = PA29 (chip RX2, hardware UART2)
+# Both are also exposed to Home Assistant as a network serial port (serial_proxy).
+# Power the board from its own USB; leave any UART adapter's 3.3 V unconnected.
+#
+# Pin map:
+#   PA00  IR LEDs - software 38 kHz carrier (ESPHome's RTL8710B PWM carrier doesn't work)
+#   PA05  status LED (inverted) - warning indicator: slow blink = warning active
+#         (e.g. API included but no client connected), fast blink = setup error
+#   PA12  IR receiver - own ISR capturing both edges (LibreTiny maps CHANGE to rising-only
+#         on RTL8710B and its digitalRead breaks in interrupts, so the ISR flips the GPIO
+#         interrupt polarity itself and reads the level straight from the input register)
+#   PA15  pinhole button
+#   PA23  dummy remote_transmitter (unconnected) - frames are picked up in on_transmit
+#   PA18  dummy remote_receiver (no signal) - ir_rf_proxy needs one to exist
+#   PA29  RXD0 pad - serial_proxy RX (hardware UART2)
+#   PA30  TXD0 pad - serial_proxy TX (hardware UART2) + download-mode strap
+
+esphome:
+  name: broadlink-rm4c-mini
+  friendly_name: RM4C Mini
+  project:
+    name: Broadlink.RM4c Mini
+    version: dev
+
+rtl87xx:
+  board: generic-rtl8710bn-2mb-788k
+
+logger:
+  baud_rate: 0         # hardware UART logging disturbs GPIO interrupts (IR receive); logs still via API
+
+api:
+  actions:
+    # Raw timings: positive = mark, negative = space (us)
+    - action: send_raw_command
+      variables:
+        command: int[]
+      then:
+        - remote_transmitter.transmit_raw:
+            transmitter_id: ir_tx
+            code: !lambda 'return command;'
+            carrier_frequency: 38kHz
+    # Pronto hex strings, the format most IR code databases use
+    - action: send_pronto
+      variables:
+        data: string
+      then:
+        - remote_transmitter.transmit_pronto:
+            transmitter_id: ir_tx
+            data: !lambda 'return data;'
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: light
+  ap:
+    ssid: "RM4C Mini Fallback"
+
+captive_portal:
+
+status_led:
+  pin:
+    number: PA05
+    inverted: true
+
+# ---------------------------------------------------------------------------
+# Pinhole button: hold 3-8 s and release = restart, hold 10 s+ = safe mode
+# ---------------------------------------------------------------------------
+binary_sensor:
+  - platform: gpio
+    name: "Button"
+    use_interrupt: true
+    interrupt_type: ANY
+    pin: { number: PA15, mode: { input: true, pullup: true }, inverted: false }
+    filters:
+      - delayed_on_off: 30ms   # debounce
+    on_multi_click:
+      - timing:
+          - ON for 3s to 8s
+          - OFF for at least 0.2s
+        then:
+          - button.press: restart_btn
+      - timing:
+          - ON for at least 10s
+        then:
+          - button.press: safe_mode_btn
+
+button:
+  - platform: restart
+    id: restart_btn
+    name: "Restart"
+    entity_category: config
+  - platform: safe_mode
+    id: safe_mode_btn
+    name: "Safe Mode Boot"
+    entity_category: config
+
+# ---------------------------------------------------------------------------
+# Serial proxy (experimental): exposes the TXD0/RXD0 pads - PA30/PA29, hardware
+# UART2 - to Home Assistant as a network-attached serial port. TXD0 doubles as
+# the download-mode strap, but that only matters at power-on; during normal run
+# the proxy owns the port. HA clients can reconfigure baud rate at runtime -
+# 115200 below is just the boot default.
+# ---------------------------------------------------------------------------
+uart:
+  id: uart_txd0
+  tx_pin: PA30
+  rx_pin: PA29
+  baud_rate: 115200
+
+serial_proxy:
+  - id: serial_proxy_txd0
+    uart_id: uart_txd0
+    name: "RM4C TXD0/RXD0"
+    port_type: TTL
+
+# ---------------------------------------------------------------------------
+# IR receiver on PA12: captures complete frames (both edges) and forwards the
+# raw timings to the HA infrared proxy receiver (learning, automations, IR
+# integrations in Home Assistant).
+# ---------------------------------------------------------------------------
+interval:
+  - interval: 20ms
+    then:
+      - lambda: |-
+          static const int rx_pin = 12;            // PA12
+          static const uint32_t cpu_mhz = 125;
+          static const uint16_t max_edges = 600;   // long IR frames need ~260+ edges
+          static volatile uint32_t edges[max_edges];
+          static volatile uint8_t levels[max_edges];   // pin level just after each edge
+          static volatile uint16_t n_edges = 0;
+          static volatile uint32_t last_edge = 0;
+          static uint32_t e[max_edges];
+          static uint8_t lv[max_edges];
+          static bool attached = false;
+          volatile uint32_t *cyccnt = (volatile uint32_t *) 0xE0001004;
+          // AmebaZ GPIO registers (port A): interrupt polarity and input level
+          volatile uint32_t *int_pol = (volatile uint32_t *) 0x4000103C;
+          volatile uint32_t *ext_port = (volatile uint32_t *) 0x40001050;
+
+          if (!attached) {
+            *(volatile uint32_t *) 0xE000EDFC |= (1UL << 24);  // enable DWT
+            *(volatile uint32_t *) 0xE0001000 |= 1UL;          // enable cycle counter
+            pinMode(rx_pin, INPUT);
+            attachInterrupt(rx_pin, []() {
+              uint32_t now = *(volatile uint32_t *) 0xE0001004;
+              uint8_t lvl = (*(volatile uint32_t *) 0x40001050 >> rx_pin) & 1;
+              // Arm for the opposite edge (LibreTiny only ever sets rising on RTL8710B)
+              if (lvl) *(volatile uint32_t *) 0x4000103C &= ~(1UL << rx_pin);
+              else     *(volatile uint32_t *) 0x4000103C |=  (1UL << rx_pin);
+              if (now - last_edge > 15000UL * cpu_mhz) n_edges = 0;   // >15 ms gap = new frame
+              if (n_edges < max_edges) { edges[n_edges] = now; levels[n_edges] = lvl; n_edges++; }
+              last_edge = now;
+            }, CHANGE);
+            // Arm for the first edge based on the idle level (normally high -> falling)
+            if ((*ext_port >> rx_pin) & 1) *int_pol &= ~(1UL << rx_pin);
+            else                           *int_pol |=  (1UL << rx_pin);
+            // Highest NVIC priority for the GPIO interrupt (IRQ 7) so Wi-Fi/RTOS critical
+            // sections can't delay edge timestamps. The handler makes no RTOS calls.
+            *(volatile uint8_t *) (0xE000E400 + 7) = 0x00;
+            attached = true;
+            return;
+          }
+
+          // Wait until a burst of edges has been followed by 20 ms of silence
+          if (n_edges == 0 || (*cyccnt - last_edge) < 20000UL * cpu_mhz) return;
+          __asm volatile("cpsid i" ::: "memory");
+          uint16_t n = n_edges;
+          for (uint16_t i = 0; i < n; i++) { e[i] = edges[i]; lv[i] = levels[i]; }
+          n_edges = 0;
+          __asm volatile("cpsie i" ::: "memory");
+
+          // Ignore our own transmissions bouncing back into the receiver
+          if (millis() - id(ir_last_tx_ms) < 300) return;
+          if (n < 8) return;   // noise
+
+          // ---- Raw timings: receiver output is active-low, so level 0 after an edge = mark ----
+          static std::vector<int32_t> raw;
+          raw.clear();
+          raw.reserve(n);
+          uint16_t start = 0;
+          while (start < n && lv[start] != 0) start++;   // begin at the first mark
+          for (uint16_t i = start; i + 1 < n; i++) {
+            int32_t d = (int32_t) ((e[i + 1] - e[i]) / cpu_mhz);
+            raw.push_back(lv[i] == 0 ? d : -d);
+          }
+          if (raw.size() < 6) return;
+
+          // Forward to Home Assistant's infrared platform (learning, automations, IR integrations)
+          id(ir_proxy_rx)->on_receive(remote_base::RemoteReceiveData(raw, 25, remote_base::TOLERANCE_MODE_PERCENTAGE));
+          ESP_LOGD("ir_rx", "Received %u timings (header %d/%d us)", (unsigned) raw.size(), (int) raw[0], (int) raw[1]);
+
+# ---------------------------------------------------------------------------
+# IR transport
+# Everything that transmits - the HA infrared proxy - goes through ir_tx: a
+# remote_transmitter on an unconnected pin. Its on_transmit reads the frame from
+# its buffer, sends it for real on PA00 with a carrier timed by the Cortex-M4
+# cycle counter, then empties the buffer.
+# NOTE: relies on ESPHome internals (TransmitCall reading the buffer without
+# resetting it) and the experimental ir_rf_proxy - recheck after ESPHome updates.
+# ---------------------------------------------------------------------------
+globals:
+  - id: ir_last_tx_ms       # millis() at the end of our last transmission (receiver ignores echoes)
+    type: uint32_t
+    initial_value: '0'
+
+remote_transmitter:
+  id: ir_tx
+  pin: PA23
+  carrier_duty_percent: 50%
+  on_transmit:
+    - lambda: |-
+          // Fires after the frame is loaded but before the dummy pin plays it. Send it for
+          // real on PA00, then empty the buffer so the dummy has nothing to play.
+          remote_base::RemoteTransmitterBase::TransmitCall call(id(ir_tx), 0);   // no reset: reads the pending frame; seq unused (perform() is never called)
+          auto *data = call.get_data();
+          const auto &timings = data->get_data();
+          if (timings.empty()) return;
+          uint32_t freq = data->get_carrier_frequency();
+          if (freq < 20000 || freq > 60000) freq = 38000;   // 0/unset -> standard IR carrier
+
+          static const uint32_t cpu_mhz = 125;              // RTL8710BN core clock
+          static const uint32_t tx_bit = 1UL << 0;          // PA00
+          volatile uint32_t *cyccnt  = (volatile uint32_t *) 0xE0001004;
+          volatile uint32_t *gpio_dr = (volatile uint32_t *) 0x40001000;   // GPIO port A data register
+          static bool ready = false;
+          if (!ready) {
+            *(volatile uint32_t *) 0xE000EDFC |= (1UL << 24);   // enable DWT
+            *(volatile uint32_t *) 0xE0001000 |= 1UL;           // enable cycle counter
+            uint32_t c0 = *cyccnt;
+            delayMicroseconds(10);
+            if (*cyccnt == c0) { ESP_LOGE("ir_tx", "DWT cycle counter not running"); return; }
+            pinMode(0, OUTPUT);
+            ready = true;
+          }
+          const uint32_t half = cpu_mhz * 1000000UL / freq / 2UL;
+
+          // Interrupts off for the whole frame: a preempting task or ISR mid-frame would merge or
+          // stretch pulses (this is what goes wrong with ESPHome's own transmitter on this chip)
+          __asm volatile("cpsid i" ::: "memory");
+          *gpio_dr &= ~tx_bit;
+          uint32_t t = *cyccnt;
+          for (int32_t us : timings) {
+            uint32_t end = t + (uint32_t) (us > 0 ? us : -us) * cpu_mhz;
+            if (us > 0) {
+              bool lvl = true;
+              while ((int32_t) (end - t) > 0) {
+                if (lvl) *gpio_dr |= tx_bit; else *gpio_dr &= ~tx_bit;
+                lvl = !lvl;
+                t += half;
+                while ((int32_t) (t - *cyccnt) > 0) {}
+              }
+              *gpio_dr &= ~tx_bit;
+            } else {
+              while ((int32_t) (end - *cyccnt) > 0) {}
+            }
+            t = end;
+          }
+          __asm volatile("cpsie i" ::: "memory");
+
+          ESP_LOGD("ir_tx", "Sent %u timings at %u Hz", (unsigned) timings.size(), (unsigned) freq);
+          data->reset();                  // dummy pin now plays nothing - halves the time spent sending
+          id(ir_last_tx_ms) = millis();
+
+remote_receiver:
+  id: ir_rx_dummy
+  pin: PA18                 # no signal here - real reception happens on PA12 above
+
+infrared:
+  - platform: ir_rf_proxy
+    id: ir_proxy_tx
+    name: "IR Proxy Transmitter"
+    remote_transmitter_id: ir_tx
+  - platform: ir_rf_proxy
+    id: ir_proxy_rx
+    name: "IR Proxy Receiver"
+    remote_receiver_id: ir_rx_dummy
+    receiver_frequency: 38kHz
