@@ -1,0 +1,399 @@
+# Sonoff ZB Bridge PRO (ZBBridge-P) as the Zigbee coordinator for Home Assistant.
+# Hardware: ESP32 (esp32dev) + TI CC2652P running Z-Stack ZNP coordinator firmware.
+# The ESP32 exposes the CC2652P UART as a serial_proxy port over the Native API
+# (ESPHome 2026.3+; still flagged EXPERIMENTAL): a RAW byte pipe with one
+# subscriber at a time, carried by the ESPHome API connection instead of a TCP
+# server. Nothing network-specific is baked in, so this same file can be
+# flashed to any number of devices and adopted by any number of Home Assistant
+# installs: each HA finds the device over mDNS (_esphomelib._tcp, published by
+# the mdns component that wifi auto-loads), adopts it, and provisions the API
+# encryption key at runtime.
+#
+# Connect the coordinator from Home Assistant (HA 2026.5+):
+#   ZHA:  add ZHA and pick this device's ESPHome serial port — its description
+#         ends in "(CC2652P)" — in the serial port picker; the radio type is
+#         auto-detected (znp). zigpy-znp toggles the RTS line on every connect
+#         to reset the radio out of a stuck bootloader, so the proxy wires its
+#         RTS pin to the radio's RST line (GPIO15, active low). The line is
+#         shared with the Zigbee RST switch; allow_other_uses on both
+#         consumers is what lets ESPHome validate the shared pin. Without the
+#         rts_pin, the pin-less port answers NOT_SUPPORTED to the toggle, ZHA's
+#         radio-type probe fails, and the flow forces a manual pick. The port
+#         rides the adopted ESPHome entry, so a changed DHCP lease no longer
+#         breaks the link the way socket://<ip>:6638 did, and the old
+#         _zigbee-coordinator mDNS discovery card is gone with the TCP server:
+#         the serial port picker is the discovery path now.
+#   Z2M:  not applicable — the port is API-only, with no tcp:// endpoint for
+#         the add-on. Keep a uart_tcp variant of this file if Z2M is the
+#         consumer.
+# For separate CC2652P firmware updates, follow README.md. Stop any ZHA
+# connection to this bridge first because the serial proxy has one subscriber.
+# The documented flasher verifies and installs SonoffZBPro_coord_20220219.
+# Both the 2022 and 2024 board-specific images set CCFG at 0x57FD8; the 2024
+# image uses type-02 Intel HEX address records and is not supported by the
+# 2022-pinned flasher.
+# The "Connected" binary sensor and "Disconnects" sensor track the HA<->device
+# API link itself; they used to track the TCP client of the old server.
+#
+# The physical button (GPIO27) authorizes Improv provisioning on a short press,
+# factory-resets the device on a long press, and publishes single_click,
+# double_click, triple_click and long_press events for Home Assistant
+# automations.
+#
+# Two LEDs, both active low: blue (GPIO2) is the Wi-Fi indicator, driven by
+# the same scripts as the RF Bridge (power-on pulse, three blinks on
+# connect, heartbeat while connected). Green (GPIO21) is the ESPHome status
+# LED: slow blink = warning (e.g. no Home Assistant client connected), fast
+# blink = setup error, off = healthy. Both also carry an internal light
+# entity (the recipe's pattern) so automations can drive them by entity
+# rather than by output action.
+#
+# The buzzer (GPIO4) is driven by rtttl over a ledc PWM output and stays
+# silent at boot; the "Beep" button sounds it on demand.
+#
+# esp32 framework > advanced pins this build to this board's own silicon:
+# GD flash vendor driver, minimum chip revision 3.1, and SRAM1 reclaimed as
+# IRAM (+40KB). All three were suggested by the device's own boot hints.
+#
+# The Bluetooth proxy re-apply sits at on_boot priority 200 on purpose:
+# on_boot callbacks are components sorted into the setup loop, higher first.
+# The template switch restores its stored state at setup priority 798 and
+# the BLE tracker sets up at 300, so anything above 798 would read the
+# pre-restore (false) state and never apply it.
+#
+# No Wi-Fi credentials and no API key live in this file:
+#   - Wi-Fi is provisioned over BLE with improv_ble whenever the device has no
+#     connection. HA discovers it as "Improv via BLE" until it joins the network
+#     (HA Bluetooth, a Companion phone, or another ESPHome proxy with active
+#     connections can send the credentials). They are kept in flash across OTA.
+#   - Home Assistant adopts the device afterwards and provisions the API
+#     encryption key at runtime; no reflash needed.
+# The first install must be over serial (UART pads; GPIO0 to GND at power-on to
+# enter the ESP32 bootloader); from then on everything is OTA. The first-flash
+# partition resize required by esp32_ble_tracker also happens on that serial
+# install, so it must not be the OTA one.
+#
+# Recipe sources:
+#   https://github.com/fdcastel/esphome-devices  (sonoff-zigbee-bridge-pro*)
+#   https://templates.blakadder.com/sonoff_ZBBridge-P.html
+#   https://esphome.io/components/serial_proxy/
+# Requires ESPHome >= 2026.11.3 (serial_proxy and improv_ble are built in);
+# min_version pinned above.
+esphome:
+  name: sonoff-zb-bridge-pro
+  friendly_name: Sonoff ZB Bridge PRO
+  min_version: 2026.11.3
+  project:
+    name: SONOFF.ZBBridge-P
+    version: dev
+  on_boot:
+    - priority: 800
+      then:
+        - script.execute: zigbee_reset
+    - priority: 200
+      then:
+        - if:
+            condition:
+              lambda: return id(bt_proxy).state;
+            then:
+              - esp32_ble_tracker.start_scan:
+                  continuous: true
+    - priority: 100
+      then:
+        - script.execute: power_on_led
+
+preferences:
+  flash_write_interval: 10min
+
+globals:
+  - id: api_disconnects
+    type: int
+    initial_value: "0"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: gd
+      minimum_chip_revision: "3.1"
+      sram1_as_iram: true
+
+wifi:
+  power_save_mode: none
+  on_connect:
+    - script.execute: wifi_connected_sequence
+  on_disconnect:
+    - script.stop: wifi_connected_sequence
+    - output.turn_off: wifi_led
+
+logger:
+  baud_rate: 0
+
+api:
+  reboot_timeout: 0s
+  on_client_connected:
+    - binary_sensor.template.publish:
+        id: ha_connected
+        state: true
+  on_client_disconnected:
+    - globals.set:
+        id: api_disconnects
+        value: 'id(api_disconnects) + 1'
+    - binary_sensor.template.publish:
+        id: ha_connected
+        state: false
+
+ota:
+  - platform: esphome
+
+improv_ble:
+  authorizer: physical_button
+
+esp32_ble_tracker:
+  scan_parameters:
+    continuous: false
+
+bluetooth_proxy:
+
+output:
+  - id: wifi_led
+    platform: gpio
+    pin:
+      number: GPIO2
+      inverted: true
+
+  - id: rtttl_out
+    platform: ledc
+    pin: GPIO4
+
+light:
+  - id: wifi_led_light
+    platform: binary
+    output: wifi_led
+    internal: true
+
+  - id: status_led_light
+    platform: status_led
+    pin:
+      number: GPIO21
+      inverted: true
+    internal: true
+
+rtttl:
+  output: rtttl_out
+
+uart:
+  id: uart_bus
+  rx_pin: GPIO23
+  tx_pin: GPIO19
+  baud_rate: 115200
+  rx_buffer_size: 1024
+
+switch:
+  - platform: gpio
+    id: zigbee_rst
+    pin:
+      number: GPIO15
+      allow_other_uses: true
+    name: Zigbee RST
+    inverted: true
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+  - platform: gpio
+    id: zigbee_bsl
+    pin: GPIO22
+    name: Zigbee BSL
+    inverted: true
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+  - platform: template
+    name: Bluetooth proxy
+    id: bt_proxy
+    icon: mdi:bluetooth
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_OFF
+    optimistic: true
+    turn_on_action:
+      - esp32_ble_tracker.start_scan:
+          continuous: true
+    turn_off_action:
+      - esp32_ble_tracker.stop_scan
+
+script:
+  - id: power_on_led
+    mode: restart
+    then:
+      - output.turn_on: wifi_led
+      - delay: 1s
+      - output.turn_off: wifi_led
+
+  - id: wifi_led_blink_3
+    mode: restart
+    then:
+      - repeat:
+          count: 3
+          then:
+            - output.turn_on: wifi_led
+            - delay: 100ms
+            - output.turn_off: wifi_led
+            - delay: 100ms
+
+  - id: wifi_connected_sequence
+    mode: restart
+    then:
+      - script.execute: wifi_led_blink_3
+      - script.execute: wifi_led_heartbeat
+
+  - id: wifi_led_heartbeat
+    mode: restart
+    then:
+      - while:
+          condition:
+            wifi.connected:
+          then:
+            - output.turn_on: wifi_led
+            - delay: 400ms
+            - output.turn_off: wifi_led
+            - delay: 5s
+
+  - id: zigbee_reset
+    then:
+      - switch.turn_off: zigbee_bsl
+      - switch.turn_on: zigbee_rst
+      - delay: 15ms
+      - switch.turn_off: zigbee_rst
+
+  - id: zigbee_bootloader
+    then:
+      - switch.turn_on: zigbee_bsl
+      - switch.turn_on: zigbee_rst
+      - delay: 10ms
+      - switch.turn_off: zigbee_rst
+
+button:
+  - platform: template
+    name: Zigbee Reset
+    entity_category: config
+    on_press:
+      - script.execute: zigbee_reset
+
+  - platform: template
+    name: Zigbee Bootloader
+    entity_category: config
+    disabled_by_default: true
+    on_press:
+      - script.execute: zigbee_bootloader
+
+  - platform: restart
+    name: Restart
+
+  - platform: factory_reset
+    id: factory_reset_button
+    internal: true
+
+  - platform: template
+    name: Beep
+    icon: mdi:volume-high
+    on_press:
+      - rtttl.play: 'long:d=1,o=5,b=100:e6'
+
+serial_proxy:
+  - id: zb_serial
+    uart_id: uart_bus
+    name: CC2652P
+    port_type: TTL
+    rts_pin:
+      number: GPIO15
+      inverted: true
+      allow_other_uses: true
+
+binary_sensor:
+  - platform: gpio
+    id: physical_button
+    internal: true
+    pin:
+      number: GPIO27
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on_off: 30ms
+    on_multi_click:
+      - timing:
+          - ON for at most 500ms
+          - OFF for at most 400ms
+          - ON for at most 500ms
+          - OFF for at most 400ms
+          - ON for at most 500ms
+          - OFF for at least 400ms
+        then:
+          - event.trigger:
+              id: button_events
+              event_type: triple_click
+      - timing:
+          - ON for at most 500ms
+          - OFF for at most 400ms
+          - ON for at most 500ms
+          - OFF for at least 400ms
+        then:
+          - event.trigger:
+              id: button_events
+              event_type: double_click
+      - timing:
+          - ON for at least 5s
+          - OFF for at least 100ms
+        then:
+          - event.trigger:
+              id: button_events
+              event_type: long_press
+          - button.press: factory_reset_button
+      - timing:
+          - ON for at most 500ms
+          - OFF for at least 400ms
+        then:
+          - event.trigger:
+              id: button_events
+              event_type: single_click
+
+  - platform: status
+    name: Status
+
+  - platform: template
+    id: ha_connected
+    name: Connected
+    device_class: connectivity
+
+event:
+  - platform: template
+    name: Button
+    id: button_events
+    event_types:
+      - single_click
+      - double_click
+      - triple_click
+      - long_press
+
+sensor:
+  - platform: template
+    name: Disconnects
+    lambda: return id(api_disconnects);
+    state_class: total_increasing
+    entity_category: diagnostic
+
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+
+text_sensor:
+  - platform: version
+    name: ESPHome version
+    hide_timestamp: true
+  - platform: wifi_info
+    ip_address:
+      name: IP address
+    mac_address:
+      name: Wi-Fi MAC address
