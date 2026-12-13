@@ -1,15 +1,13 @@
 name: Build and Publish ESPHome firmware and website
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 jobs:
   build:
     uses: esphome/workflows/.github/workflows/publish.yml@main
     with:
       # CHANGEME: Set the filenames of your config files here:
-      files: sonoff-m5-1c.yaml
+      files: sonoff-m5-1c/sonoff-m5-1c.yaml
       # CHANGEME: Set the name of your project here:
       name: Custom devices @duhow

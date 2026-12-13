@@ -1,8 +1,6 @@
-substitutions:
-  name: Sonoff M5 1C
-
 esphome:
-  name: ${name}
+  name: sonoff-m5-1c
+  friendly_name: Sonoff M5 1C
   # Automatically add the mac address to the name
   # so you can use a single firmware for all devices
   name_add_mac_suffix: true
@@ -26,10 +24,17 @@ api:
 
 # OTA is required for Over-the-Air updating
 ota:
+  - platform: esphome
+
+wifi:
+  ap:
+
+captive_portal:
+improv_serial:
 
 # This should point to the public location of this yaml file.
 dashboard_import:
-  package_import_url: github://duhow/esphome-devices/sonoff-m5-1c.yaml@main
+  package_import_url: github://duhow/esphome-devices/sonoff-m5-1c/sonoff-m5-1c.yaml@main
 
 light:
 - platform: status_led

@@ -10,7 +10,7 @@ jobs:
     strategy:
       matrix:
         file:
-          - sonoff-m5-1c.yaml
+          - sonoff-m5-1c/sonoff-m5-1c.yaml
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
