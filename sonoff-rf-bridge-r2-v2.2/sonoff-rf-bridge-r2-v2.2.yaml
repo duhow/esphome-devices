@@ -1,0 +1,259 @@
+# Sonoff RF Bridge R2 V2.2 (reported PCB markings: 2021.01.19, YX-02, E526676).
+# This build targets the ESP8285 only. Keep the stock firmware on the OB38S003.
+# Reference: https://esphome.io/components/rf_bridge/
+# PCB pinout: https://github.com/mightymos/RF-Bridge-OB38S003/blob/main/notes/sonoff_r2v2.2_connector_pinouts_fv1.txt
+# RF MCU pins: https://github.com/mightymos/RF-Bridge-OB38S003/blob/main/inc/sonoffr22_pins.h
+# The IR/RF proxy requires a remote receiver or transmitter backend. It cannot
+# use the stock UART-connected RF MCU as that backend.
+# The RF activity LED is on the OB38S003 and remains under its firmware's control.
+esphome:
+  name: sonoff-rf-bridge-r2
+  friendly_name: Sonoff RF Bridge R2 V2.2
+  min_version: 2026.11.3
+  project:
+    name: SONOFF.RF BridgeR2
+    version: dev
+  on_boot:
+    - priority: 300 # Name the fallback AP before Wi-Fi setup, without renaming the node.
+      then:
+        - lambda: |-
+            char mac[esphome::MAC_ADDRESS_BUFFER_SIZE];
+            esphome::get_mac_address_into_buffer(mac);
+            char ssid[33];
+            snprintf(ssid, sizeof(ssid), "Sonoff RF-%.6s", mac + 6);
+            auto ap = id(bridge_wifi).get_ap();
+            ap.set_ssid(ssid);
+            id(bridge_wifi).set_ap(ap);
+    # Power-on LED pulse. Low priority runs after setup so it precedes the
+    # Wi-Fi heartbeat and is not overwritten by it.
+    - priority: 100
+      then:
+        - script.execute: power_on_led
+
+preferences:
+  flash_write_interval: 10min
+
+esp8266:
+  board: esp8285
+
+wifi:
+  id: bridge_wifi
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # The portal opens when the configured network is unavailable.
+  ap:
+    ssid: Sonoff RF
+    ap_timeout: 120s
+  on_connect:
+    - script.execute: wifi_connected_sequence
+  on_disconnect:
+    - script.stop: wifi_connected_sequence
+    - output.turn_off: wifi_led
+
+captive_portal:
+
+globals:
+  - id: rf_learning
+    type: bool
+    initial_value: "false"
+    restore_value: no
+
+time:
+  - platform: sntp
+    id: sntp_time
+    update_interval: 4h
+
+script:
+  - id: power_on_led
+    mode: restart
+    then:
+      - output.turn_on: wifi_led
+      - delay: 1s
+      - output.turn_off: wifi_led
+  - id: wifi_led_blink_3
+    mode: restart
+    then:
+      - repeat:
+          count: 3
+          then:
+            - output.turn_on: wifi_led
+            - delay: 100ms
+            - output.turn_off: wifi_led
+            - delay: 100ms
+  - id: wifi_connected_sequence
+    mode: restart
+    then:
+      - script.execute: wifi_led_blink_3
+      - script.execute: wifi_led_heartbeat
+  - id: wifi_led_heartbeat
+    mode: restart
+    then:
+      - while:
+          condition:
+            wifi.connected:
+          then:
+            - output.turn_on: wifi_led
+            - delay: 400ms
+            - output.turn_off: wifi_led
+            - delay: 5s
+
+output:
+  - platform: gpio
+    id: wifi_led
+    pin:
+      number: GPIO13
+      inverted: true
+
+binary_sensor:
+  - platform: gpio
+    id: pairing_button
+    internal: true
+    pin:
+      number: GPIO0 # Bootloader strap: hold only when deliberately entering flash mode.
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on_off: 30ms
+    on_multi_click:
+      - timing:
+          - ON for at most 400ms
+          - OFF for at most 400ms
+          - ON for at most 400ms
+          - OFF for at least 250ms
+        then:
+          - if:
+              condition:
+                lambda: return id(rf_learning);
+              then:
+                - lambda: id(rf_learning) = false;
+                - rf_bridge.beep:
+                    duration: 50
+              else:
+                - lambda: id(rf_learning) = true;
+                - rf_bridge.learn
+      - timing:
+          - ON for 3s to 6s
+          - OFF for at least 100ms
+        then:
+          - button.press: restart_bridge
+      - timing:
+          - ON for at least 12s
+          - OFF for at least 250ms
+        then:
+          - button.press: reset_bridge
+
+logger:
+  baud_rate: 0 # UART0 is the link to the RF MCU; network logs still work.
+
+# On an unmodified V2.2 board, the RF MCU uses UART0, not GPIO4/GPIO5.
+uart:
+  tx_pin: GPIO1
+  rx_pin: GPIO3
+  baud_rate: 19200
+
+api:
+  encryption:
+    key: !secret sonoff_rf_bridge_r2__encryption_key
+  actions:
+    - action: send_rf_code
+      variables:
+        sync: int
+        low: int
+        high: int
+        code: int
+      then:
+        - if:
+            condition:
+              lambda: |-
+                return sync > 0 && sync <= 0xFFFF &&
+                       low > 0 && low <= 0xFFFF &&
+                       high > 0 && high <= 0xFFFF &&
+                       code >= 0 && code <= 0xFFFFFF;
+            then:
+              - rf_bridge.send_code:
+                  sync: !lambda 'return sync;'
+                  low: !lambda 'return low;'
+                  high: !lambda 'return high;'
+                  code: !lambda 'return code;'
+            else:
+              - logger.log:
+                  level: WARN
+                  format: "RF send ignored: expected positive 16-bit timings and a 24-bit code."
+
+    - action: learn_rf_code
+      then:
+        - rf_bridge.learn
+
+ota:
+  - platform: esphome
+    encryption: # Uses the native API key.
+
+button:
+  - platform: template
+    name: Learn RF code
+    on_press:
+      - rf_bridge.learn
+  - platform: restart
+    id: restart_bridge
+    name: Restart
+  - platform: factory_reset
+    id: reset_bridge
+    internal: true
+
+event:
+  - platform: template
+    name: RF reception
+    id: rf_reception
+    event_types:
+      - code_received
+
+text_sensor:
+  - platform: template
+    name: Last RF frame
+    id: last_rf_frame
+    entity_category: diagnostic
+    update_interval: never
+  - platform: version
+    name: ESPHome version
+    hide_timestamp: true
+  - platform: wifi_info
+    ip_address:
+      name: IP address
+    mac_address:
+      name: Wi-Fi MAC address
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+
+rf_bridge:
+  on_code_received:
+    - logger.log:
+        format: "Received RF code: sync=%u low=%u high=%u code=%u"
+        args:
+          - "static_cast<unsigned>(data.sync)"
+          - "static_cast<unsigned>(data.low)"
+          - "static_cast<unsigned>(data.high)"
+          - "static_cast<unsigned>(data.code)"
+    - text_sensor.template.publish:
+        id: last_rf_frame
+        state: !lambda |-
+          return "sync=" + std::to_string(data.sync) + " low=" + std::to_string(data.low) +
+                 " high=" + std::to_string(data.high) + " code=" + std::to_string(data.code);
+    # Native entity for generic reception notifications, even for identical frames.
+    - event.trigger:
+        id: rf_reception
+        event_type: code_received
+    # Use this payload event for automations that match a specific RF code.
+    # It requires "Allow the device to perform Home Assistant actions"; the
+    # native entities above do not. Convert its decimal strings to integers for TX.
+    - homeassistant.event:
+        event: esphome.sonoff_rf_bridge_r2_code_received
+        data:
+          sync: !lambda 'return std::to_string(data.sync);'
+          low: !lambda 'return std::to_string(data.low);'
+          high: !lambda 'return std::to_string(data.high);'
+          code: !lambda 'return std::to_string(data.code);'
