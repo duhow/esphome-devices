@@ -42,11 +42,9 @@
 #
 # Two LEDs, both active low: blue (GPIO2) is the Wi-Fi indicator, driven by
 # the same scripts as the RF Bridge (power-on pulse, three blinks on
-# connect, heartbeat while connected). Green (GPIO21) is the ESPHome status
-# LED: slow blink = warning (e.g. no Home Assistant client connected), fast
-# blink = setup error, off = healthy. Both also carry an internal light
-# entity (the recipe's pattern) so automations can drive them by entity
-# rather than by output action.
+# connect, heartbeat while connected). Green (GPIO21) flashes when the
+# CC2652P UART sends or receives data and is otherwise off while healthy.
+# ESPHome warnings and errors take priority on the green LED.
 #
 # The buzzer (GPIO4) is driven by rtttl over a ledc PWM output and stays
 # silent at boot; the "Beep" button sounds it on demand.
@@ -129,6 +127,8 @@ wifi:
 
 logger:
   baud_rate: 0
+  logs:
+    status_led: INFO
 
 api:
   reboot_timeout: 0s
@@ -179,6 +179,7 @@ light:
       number: GPIO21
       inverted: true
     internal: true
+    restore_mode: ALWAYS_OFF
 
 rtttl:
   output: rtttl_out
@@ -189,6 +190,19 @@ uart:
   tx_pin: GPIO19
   baud_rate: 115200
   rx_buffer_size: 1024
+  debug:
+    direction: BOTH
+    dummy_receiver: false
+    after:
+      bytes: 32
+      timeout: 15ms
+    sequence:
+      - if:
+          condition:
+            not:
+              script.is_running: zigbee_activity_led
+          then:
+            - script.execute: zigbee_activity_led
 
 switch:
   - platform: gpio
@@ -223,6 +237,14 @@ switch:
       - esp32_ble_tracker.stop_scan
 
 script:
+  - id: zigbee_activity_led
+    mode: single
+    then:
+      - light.turn_on: status_led_light
+      - delay: 75ms
+      - light.turn_off: status_led_light
+      - delay: 75ms
+
   - id: power_on_led
     mode: restart
     then:
